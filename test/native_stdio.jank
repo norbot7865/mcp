@@ -1,0 +1,141 @@
+(require '[clojure.string :as str]
+         '[clojure.test :as test :refer [deftest is testing]]
+         '[kmet.host.concurrent :as concurrent]
+         '[kmet.host.process :as process]
+         '[kmet.mcp.transport :as transport]
+         '[kmet.mcp.transport.stdio :as stdio])
+
+(cpp/raw "#include <chrono>\n#include <thread>\nnamespace native_mcp_test { inline void sleep_ms(long long ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); } }")
+
+(defn sleep-ms [ms] (cpp/native_mcp_test.sleep_ms ms) nil)
+
+(defn wait-until [pred]
+  (loop [n 0]
+    (cond (pred) true
+          (> n 500) false
+          :else (do (sleep-ms 10) (recur (inc n))))))
+
+;; The shared line-framing fixture server of the net checkout.
+(def server ["python3" "../net/test/fixtures/jsonrpc_server.py" "line"])
+
+(defn connect!
+  ([] (connect! {}))
+  ([opts] (stdio/connect! {:command server} opts)))
+
+(defn thrown-data
+  "[message data] of what F threw, nil when it returned."
+  [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e [(ex-message e) (ex-data e)])))
+
+(defn await! [p]
+  (let [{:keys [status value]} (concurrent/deref-signal p nil 15000)]
+    (if (= :done status) value :test-wait-timeout)))
+
+(deftest request-response
+  (let [conn (connect!)]
+    (is (= :stdio (:transport conn)))
+    (is (stdio/alive? conn))
+    (is (= {:s "héllo €"} (stdio/request! conn "echo" {:s "héllo €"} 10000 nil {})))
+    (is (nil? @(:progress-callback conn)) "the progress hook is cleared after a call")
+    (stdio/close! conn)))
+
+(deftest error-contract
+  (let [conn (connect!)
+        [msg data] (thrown-data #(stdio/request! conn "bogus" {} 10000 nil {}))]
+    (is (= "MCP error -32601: Method not found" msg))
+    (is (= {:type :mcp-error :code -32601 :message "Method not found"} data))
+    (stdio/close! conn)))
+
+(deftest timeout-cancels-the-abandoned-request
+  (let [conn (connect!)
+        [msg data] (thrown-data #(stdio/request! conn "slow" {:ms 600} 100 nil {}))]
+    (is (= "MCP request timed out after 100ms: slow" msg))
+    (is (= {:type :mcp-error :timeout-ms 100 :method "slow"} data))
+    (sleep-ms 700)
+    (is (= {:ok 1} (stdio/request! conn "echo" {:ok 1} 10000 nil {}))
+        "the session survives and the late answer was dropped")
+    (stdio/close! conn)))
+
+(deftest cancel-signal
+  (let [conn (connect!)
+        signal (atom false)
+        out (promise)]
+    (concurrent/spawn
+     #(deliver out (thrown-data (fn [] (stdio/request! conn "slow" {:ms 5000} 20000 nil {:signal signal})))))
+    (sleep-ms 200)
+    (reset! signal true)
+    (let [[msg data] (await! out)]
+      (is (= "MCP request cancelled: slow" msg))
+      (is (true? (:cancelled data))))
+    (stdio/close! conn)))
+
+(deftest progress-and-notifications
+  (let [progress (atom [])
+        notes (atom [])
+        conn (connect! {:on-notification (fn [_ msg] (swap! notes conj (:method msg)))})]
+    (is (= "done" (stdio/request! conn "progress" {} 10000
+                                  (fn [msg] (swap! progress conj (-> msg :params :progress))) {})))
+    (is (= [1] @progress) "the in-flight request's callback got the progress frame")
+    (is (= ["notifications/progress"] @notes) "the conn-level handler saw it too")
+    (stdio/close! conn)))
+
+(deftest server-ping-is-answered
+  (let [conn (connect!)]
+    (is (= {:jsonrpc "2.0" :id 9000 :result {}}
+           (stdio/request! conn "ask" {} 10000 nil {}))
+        "a server->client ping gets an empty result")
+    (stdio/close! conn)))
+
+(deftest listen-subscription
+  (let [frames (atom [])
+        ;; frames reach :on-frame only through the conn-level notification
+        ;; handler, so a conn built without one routes nothing (as on the JVM)
+        conn (connect! {:on-notification (fn [_ _])})
+        {:keys [stop! ended]} (stdio/listen! conn {:toolsListChanged true}
+                                             (fn [msg] (swap! frames conj (:method msg))))]
+    (is (wait-until #(seq @frames)))
+    (is (= ["notifications/subscriptions/acknowledged"] @frames))
+    (is (= "sub-1" (:subscription-id @(:listen conn))) "the ack names the subscription")
+    ;; the fixture server is single-threaded: it cannot answer other
+    ;; requests while the subscription is open, so none is sent here
+    (stop!)
+    (is (= :stopped (await! ended)))
+    (is (wait-until #(nil? @(:listen conn))) "the slot is cleared once the request ends")
+    (stdio/close! conn)))
+
+(deftest listen-released-by-close
+  (let [conn (connect!)
+        {:keys [ended]} (stdio/listen! conn {} (fn [_]))]
+    (sleep-ms 300)
+    (stdio/close! conn)
+    (let [outcome (await! ended)]
+      (is (map? outcome))
+      (is (some? (:error outcome))))))
+
+(deftest process-death-reports-stderr
+  (let [conn (stdio/connect! {:command ["sh" "-c" "echo 'why it died' >&2; exit 2"]} {})
+        [msg data] (thrown-data #(stdio/request! conn "initialize" {} 10000 nil {}))]
+    (is (str/starts-with? msg "MCP connect failed: process exited while waiting for initialize"))
+    (is (str/includes? msg "why it died"))
+    (is (= :stdio (:transport data)))
+    (stdio/close! conn)))
+
+(deftest close-kills-and-untracks
+  (let [conn (stdio/connect! {:command ["sh" "-c" "trap '' TERM; sleep 30"]} {})
+        h (:proc conn)]
+    (is (process/alive? h))
+    (stdio/close! conn)
+    (is (not (process/alive? h)))
+    (is (not (stdio/alive? conn)))
+    (stdio/close! conn)))
+
+(deftest send-async-notification
+  (let [conn (connect!)]
+    (is (nil? (stdio/send-async! conn {:method "notifications/initialized" :params {}})))
+    (is (= {:ok 2} (stdio/request! conn "echo" {:ok 2} 10000 nil {})))
+    (stdio/close! conn)))
+
+(let [{:keys [fail error]} (test/run-tests)]
+  (when (pos? (+ fail error))
+    (throw (ex-info "native mcp stdio tests failed" {:fail fail :error error}))))

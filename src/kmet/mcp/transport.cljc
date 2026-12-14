@@ -67,8 +67,8 @@
    and the channel wait loop that matches a response id while dispatching
    everything else. Calling the transport-specific send-async! is passed
    in, so this namespace never requires a transport."
-  (:require [clojure.core.async :as async]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
+            #?@(:jank [] :default [[clojure.core.async :as async]])
             [kmet.host.concurrent :as concurrent]
             [kmet.net.json :as json]))
 
@@ -352,7 +352,7 @@
             (when (nil? (:subscription-id listen))
               (swap! listen-atom assoc :subscription-id sid))
             (when-let [f (:on-frame listen)]
-              (try (f msg) (catch Exception _ nil)))
+              (try (f msg) (catch #?(:jank :default :default Exception) _ nil)))
             true)
 
           :else false)))))
@@ -416,10 +416,15 @@
                    (= "notifications/progress" (:method msg)))
           (on-notification msg))
         (when-let [f (:on-notification conn)]
-          (try (f conn msg) (catch Exception _ nil))))
+          (try (f conn msg) (catch #?(:jank :default :default Exception) _ nil))))
 
     :else nil))
 
+#?(:jank nil
+   ;; The legacy HTTP+SSE binding's channel wait loop: core.async only.
+   ;; The native host has no SSE-binding transport yet (kmetia-51s.7).
+   :default
+   (do
 (def ^:private signal-poll-ms
   "How often a signal-aware wait re-checks the cancel signal."
   100)
@@ -478,4 +483,4 @@
                     (do (dispatch-server-message! conn msg on-notification send-async!)
                         (recur))
 
-                    :else (recur)))))))))))
+                    :else (recur)))))))))))))

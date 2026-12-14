@@ -51,7 +51,7 @@
     (when (and (= "notifications/progress" (:method msg)) @callback)
       (@callback msg))
     (when (and notify (transport/route-listen-frame! listen-atom msg))
-      (try (notify @conn-atom msg) (catch Exception _ nil)))))
+      (try (notify @conn-atom msg) (catch #?(:jank :default :default Exception) _ nil)))))
 
 (defn- dead-message
   "Diagnostic message for a dead stdio process (stderr tail appended). The
@@ -78,7 +78,7 @@
                                   :reason (str "kmet: " method " — timed out")}
                            (transport/modern-conn? conn)
                            (update :_meta merge (transport/conn-meta conn))))
-           (catch Exception _ nil))
+           (catch #?(:jank :default :default Exception) _ nil))
       (transport/mcp-error (str "MCP request timed out after " timeout-ms "ms: " method)
                            {:timeout-ms timeout-ms :method method}))
 
@@ -92,7 +92,7 @@
                                     :reason (str "kmet: " method " — cancelled")}
                              (transport/modern-conn? conn)
                              (update :_meta merge (transport/conn-meta conn))))
-             (catch Exception _ nil)))
+             (catch #?(:jank :default :default Exception) _ nil)))
       (transport/cancelled-error method))
 
     ::jrpc/request-error
@@ -121,7 +121,7 @@
         kill! (fn []
                 (when-let [p @pid]
                   (try (process/kill-process-tree! p)
-                       (catch Exception _ nil))
+                       (catch #?(:jank :default :default Exception) _ nil))
                   (process/untrack-pid! p)
                   (reset! pid nil)))
         conn (jrpc/connect-stdio
@@ -140,7 +140,7 @@
     (assoc conn
            :transport :stdio
            :listen listen
-           :req-lock (Object.)
+           :req-lock #?(:jank (atom nil) :default (Object.))
            :progress-callback callback
            :conn-ref conn-atom)))
 
@@ -173,25 +173,31 @@
                                          :reason "kmet: subscription closed"}
                                   (transport/modern-conn? conn)
                                   (update :_meta merge (transport/conn-meta conn))))
-                  (catch Exception _ nil))
+                  (catch #?(:jank :default :default Exception) _ nil))
                 (deliver ended :stopped))
+        clear-listen! (fn []
+                        ;; clear only our own entry: a re-listen may have
+                        ;; installed a fresh one already
+                        (swap! listen-atom
+                               (fn [l] (when-not (= id (:id l)) l))))
         run (fn []
-              (try
-                (if @stopped
-                ;; stopped before the request went out: there is
-                ;; nothing to cancel, so don't subscribe at all
-                  (deliver ended :stopped)
-                  (do
-                    (jrpc/request! conn transport/listen-method params
-                                   {:timeout-ms jrpc/no-deadline :id id})
-                    (deliver ended (if @stopped :stopped :ended))))
-                (catch Exception e
-                  (deliver ended (if @stopped :stopped {:error e})))
-                (finally
-                ;; clear only our own entry: a re-listen may have
-                ;; installed a fresh one already
-                  (swap! listen-atom
-                         (fn [l] (when-not (= id (:id l)) l))))))
+              ;; no finally: jank cannot combine it with a catch, so the outcome
+              ;; is computed first and the cleanup runs after (Throwable keeps
+              ;; the JVM cleanup guarantee a finally gave)
+              (let [outcome
+                    (try
+                      (if @stopped
+                        ;; stopped before the request went out: there is
+                        ;; nothing to cancel, so don't subscribe at all
+                        :stopped
+                        (do
+                          (jrpc/request! conn transport/listen-method params
+                                         {:timeout-ms jrpc/no-deadline :id id})
+                          (if @stopped :stopped :ended)))
+                      (catch #?(:jank cpp/jank.runtime.object_ref :default Throwable) e
+                        (if @stopped :stopped {:error e})))]
+                (deliver ended outcome)
+                (clear-listen!)))
         _ (reset! listen-atom {:id id :subscription-id nil :on-frame on-frame
                                :stop! stop!})
         ;; the parked request thread is released by close! (its pending
@@ -209,12 +215,16 @@
   [conn method params timeout-ms on-notification {:keys [signal]}]
   (transport/touch! conn)
   (reset! (:progress-callback conn) on-notification)
-  (try
-    (jrpc/request! conn method params {:timeout-ms timeout-ms :signal signal})
-    (catch Exception e
-      (throw (translate-exception conn e method timeout-ms)))
-    (finally
-      (reset! (:progress-callback conn) nil))))
+  (let [outcome (try
+                  [:ok (jrpc/request! conn method params
+                                      {:timeout-ms timeout-ms :signal signal})]
+                  (catch #?(:jank cpp/jank.runtime.object_ref :default Throwable) e
+                    [:error e]))]
+    ;; reset before rethrowing (no finally: see listen!)
+    (reset! (:progress-callback conn) nil)
+    (if (= :error (first outcome))
+      (throw (translate-exception conn (second outcome) method timeout-ms))
+      (second outcome))))
 
 (defn send-async!
   "Deliver a JSON-RPC message that expects no answer (a notification)."
