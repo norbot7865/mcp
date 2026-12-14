@@ -136,6 +136,61 @@
     (is (= {:ok 2} (stdio/request! conn "echo" {:ok 2} 10000 nil {})))
     (stdio/close! conn)))
 
+
+;; ─── Legacy SSE wait loop over a host queue ────────────────────────────────
+
+(defn wait! [q id timeout-ms & {:keys [signal]}]
+  (let [result (atom nil)
+        sent (atom [])
+        notes (atom [])
+        conn {:transport :stdio :on-notification (fn [_ m] (swap! notes conj (:method m)))}
+        outcome (thrown-data
+                 #(reset! result (transport/wait-for-response
+                                  conn q id "tools/call" timeout-ms
+                                  (fn [m] (swap! notes conj [:progress (:method m)]))
+                                  (fn [_ msg] (swap! sent conj msg))
+                                  signal)))]
+    {:threw outcome :result @result :sent @sent :notes @notes}))
+
+(deftest wait-for-response-matches-id-and-dispatches-the-rest
+  (let [q (concurrent/queue)]
+    (concurrent/put! q {:method "notifications/progress" :params {}})
+    (concurrent/put! q {:id 99 :method "ping"})
+    (concurrent/put! q {:id 7 :result {:ok true}})
+    (let [{:keys [threw result sent notes]} (wait! q 7 5000)]
+      (is (nil? threw))
+      (is (= {:id 7 :result {:ok true}} result))
+      (is (= [{:jsonrpc "2.0" :id 99 :result {}}] sent) "the server ping was answered")
+      (is (= [[:progress "notifications/progress"] "notifications/progress"] notes)
+          "the in-flight hook and the conn-level handler both saw the progress frame"))))
+
+(deftest wait-for-response-error-timeout-cancel-and-eof
+  (testing "an error response becomes an MCP error"
+    (let [q (concurrent/queue)]
+      (concurrent/put! q {:id 1 :error {:code -32000 :message "nope"}})
+      (let [{[msg data] :threw} (wait! q 1 5000)]
+        (is (= "MCP error -32000: nope" msg))
+        (is (= -32000 (:code data))))))
+  (testing "timeout cancels the abandoned request"
+    (let [{[msg data] :threw sent :sent} (wait! (concurrent/queue) 1 60)]
+      (is (= "MCP request timed out after 60ms: tools/call" msg))
+      (is (= 60 (:timeout-ms data)))
+      (is (= "notifications/cancelled" (:method (first sent))))))
+  (testing "the cancel signal is noticed within a poll slice"
+    (let [signal (atom false)
+          out (promise)]
+      (concurrent/spawn #(deliver out (wait! (concurrent/queue) 1 20000 :signal signal)))
+      (sleep-ms 150)
+      (reset! signal true)
+      (let [{[msg data] :threw sent :sent} (await! out)]
+        (is (= "MCP request cancelled: tools/call" msg))
+        (is (true? (:cancelled data)))
+        (is (= "notifications/cancelled" (:method (first sent)))))))
+  (testing "a closed queue is end of stream"
+    (let [q (concurrent/queue)]
+      (concurrent/close! q)
+      (is (= :kmet.mcp.transport/eof (:result (wait! q 1 5000)))))))
+
 (let [{:keys [fail error]} (test/run-tests)]
   (when (pos? (+ fail error))
     (throw (ex-info "native mcp stdio tests failed" {:fail fail :error error}))))

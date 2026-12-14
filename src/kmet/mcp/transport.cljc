@@ -420,11 +420,18 @@
 
     :else nil))
 
-#?(:jank nil
-   ;; The legacy HTTP+SSE binding's channel wait loop: core.async only.
-   ;; The native host has no SSE-binding transport yet (kmetia-51s.7).
-   :default
-   (do
+(defn- take-slice
+  "The next message on CH, or ::slice-timeout when none arrives within
+   WAIT-MS. CH is a core.async channel on the JVM and a
+   kmet.host.concurrent queue on jank (a closed queue answers
+   concurrent/closed, which the caller treats as end of stream)."
+  [ch wait-ms]
+  #?(:jank (let [{:keys [status value]} (concurrent/take-timeout! ch (max 1 wait-ms) nil)]
+             (if (= :done status) value ::slice-timeout))
+     :default (let [timeout-ch (async/timeout (max 1 wait-ms))
+                    [value port] (async/alts!! [ch timeout-ch])]
+                (if (identical? port timeout-ch) ::slice-timeout value))))
+
 (def ^:private signal-poll-ms
   "How often a signal-aware wait re-checks the cancel signal."
   100)
@@ -452,10 +459,9 @@
                         (str "MCP request timed out after " timeout-ms "ms: " method)
                         {:timeout-ms timeout-ms :method method})))
             (let [wait-ms (if signal (min remaining signal-poll-ms) remaining)
-                  timeout-ch (async/timeout (max 1 wait-ms))
-                  [value port] (async/alts!! [ch timeout-ch])]
+                  value (take-slice ch wait-ms)]
               (cond
-                (identical? port timeout-ch)
+                (identical? value ::slice-timeout)
                 (if (and signal (< (concurrent/monotonic-ms) deadline))
                   (recur)
                   (do (cancel! conn id method "timed out" send-async!)
@@ -463,7 +469,8 @@
                               (str "MCP request timed out after " timeout-ms "ms: " method)
                               {:timeout-ms timeout-ms :method method}))))
 
-                (or (nil? value) (= eof-marker value)) eof-marker
+                (or (nil? value) (= eof-marker value) #?(:jank (= concurrent/closed value) :default false))
+                eof-marker
 
                 :else
                 (let [msg value]
@@ -483,4 +490,4 @@
                     (do (dispatch-server-message! conn msg on-notification send-async!)
                         (recur))
 
-                    :else (recur)))))))))))))
+                    :else (recur)))))))))))
