@@ -22,9 +22,10 @@
    SSE binding reuses, plus the SEP-2243 custom-header helpers
    (x-mcp-param-headers / valid-x-mcp-header?) for tool parameters
    annotated x-mcp-header."
-  (:require [clojure.core.async :as async]
-            [clojure.java.io :as io]
+  (:require #?@(:jank [] :default [[clojure.core.async :as async]
+                                   [clojure.java.io :as io]])
             [clojure.string :as str]
+            [kmet.host.base64 :as base64]
             [kmet.host.concurrent :as concurrent]
             [kmet.net.http :as http]
             [kmet.net.json :as json]
@@ -32,6 +33,68 @@
             [kmet.net.sse :as sse]))
 
 (def ^:private spawn concurrent/spawn)
+
+;; ─── Host seams: response bodies and message channels ─────────────────────
+;; JVM: a body is an InputStream read through a BufferedReader and the SSE
+;; reader hands messages over a core.async channel. jank: a body is the
+;; native stream of kmet.net.http (or a map with :read-chunk!/:close!, the
+;; seam the net tests use), read in chunks, and the hand-off is a
+;; kmet.host.concurrent queue.
+
+#?(:jank
+   (defn- native-line-reader
+     "A pull reader over a native body: (next-line) answers the next line
+      (CR, LF or CRLF ends one), nil at EOF, and throws when the stream
+      fails, like BufferedReader/readLine."
+     [body]
+     (let [read-chunk (or (:read-chunk! body) #(http/read-chunk! body))
+           state (atom {:buf "" :skip-lf? false :eof? false})]
+       (fn next-line []
+         (let [{:keys [buf skip-lf? eof?]} @state
+               buf (if (and skip-lf? (seq buf) (= \newline (first buf))) (subs buf 1) buf)
+               skip-lf? (and skip-lf? (empty? buf))
+               pos (cpp/kmet.net.native_sse.eol buf 0)]
+           (cond
+             (>= pos 0)
+             (let [cr? (cpp/kmet.net.native_sse.cr_at buf pos)
+                   rest-buf (subs buf (inc pos))]
+               (reset! state {:buf rest-buf :skip-lf? (and cr? (empty? rest-buf)) :eof? eof?})
+               (if (and cr? (seq rest-buf) (= \newline (first rest-buf)))
+                 (swap! state assoc :buf (subs rest-buf 1))
+                 nil)
+               (subs buf 0 pos))
+
+             eof? (when (seq buf) (reset! state {:buf "" :skip-lf? false :eof? true}) buf)
+
+             :else
+             (if-let [chunk (read-chunk)]
+               (do (reset! state {:buf (str buf chunk) :skip-lf? skip-lf? :eof? false})
+                   (next-line))
+               (do (reset! state {:buf buf :skip-lf? skip-lf? :eof? true})
+                   (next-line)))))))))
+
+(defn- read-lines
+  "Call (F next-line) with a function answering the body's next line, nil at
+   EOF. The reader is released when F returns (the response itself is closed
+   by the caller)."
+  [body f]
+  #?(:jank (f (native-line-reader body))
+     :default (with-open [rdr (io/reader body)]
+                (f #(.readLine rdr)))))
+
+(defn- body-text
+  "The whole body as a string."
+  [body]
+  #?(:jank (let [read-chunk (or (:read-chunk! body) #(http/read-chunk! body))]
+             (loop [chunks []]
+               (if-let [chunk (read-chunk)]
+                 (recur (conj chunks chunk))
+                 (apply str chunks))))
+     :default (slurp body)))
+
+(defn- make-channel [] #?(:jank (concurrent/queue) :default (async/chan 128)))
+(defn- channel-put! [ch v] #?(:jank (concurrent/put! ch v) :default (async/put! ch v)))
+(defn- channel-close! [ch] #?(:jank (concurrent/close! ch) :default (async/close! ch)))
 
 (declare send-async!)
 
@@ -57,7 +120,7 @@
    :on-401 (:on-401 opts)
    :on-notification (:on-notification opts)
    :request-fn (:request-fn opts)
-   :req-lock (Object.)})
+   :req-lock #?(:jank (atom nil) :default (Object.))})
 
 (defn- base-http-headers
   "Static headers for an MCP POST: Mcp-Session-Id and the negotiated
@@ -87,8 +150,7 @@
                      s))
       s
       (str "=?base64?"
-           (.encodeToString (java.util.Base64/getEncoder)
-                            (.getBytes s "UTF-8"))
+           (base64/encode s)
            "?="))))
 
 (defn- name-header-value
@@ -338,9 +400,10 @@
    stream to ON-NOTIFICATION. The server closes the stream after the
    result."
   [conn body id on-notification]
-  (with-open [rdr (io/reader body)]
+  (read-lines body
+   (fn [next-line]
     (loop [event-name nil buf ""]
-      (let [line (.readLine rdr)]
+      (let [line (next-line)]
         (cond
           (nil? line) nil
           :else
@@ -350,14 +413,14 @@
               data (recur event-name (sse/append-data buf data))
               (and (str/blank? line) (seq buf))
               (let [parsed (try (json/parse-string buf true)
-                                (catch Exception _ nil))]
+                                (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil))]
                 (if (and (map? parsed) (= id (:id parsed)))
                   parsed
                   (do (when (map? parsed)
                         (transport/dispatch-server-message!
                          conn parsed on-notification send-async!))
                       (recur nil ""))))
-              :else (recur event-name buf))))))))
+              :else (recur event-name buf)))))))))
 
 (defn parse-http-response
   "Parse an HTTP response by content type into the JSON-RPC response map
@@ -379,7 +442,7 @@
           (read-sse-response conn (:body response) id on-notification)
 
           (str/includes? content-type "application/json")
-          (let [text (slurp (:body response))]
+          (let [text (body-text (:body response))]
             (when (seq (str/trim text))
               (json/parse-string text true)))
 
@@ -390,10 +453,10 @@
 
         :else
         (let [text (when-let [b (:body response)]
-                     (try (str/trim (slurp b)) (catch Exception _ nil)))
+                     (try (str/trim (body-text b)) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
               error (:error (when (seq text)
                               (try (json/parse-string text true)
-                                   (catch Exception _ nil))))]
+                                   (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil))))]
           (throw (transport/mcp-error
                   (str "MCP connect failed: HTTP " status
                        (when (seq text) (str ": " text)))
@@ -404,7 +467,7 @@
                                         :message (:message error)
                                         :data (:data error))))))))
     (finally
-      (try (http/close! response) (catch Exception _ nil)))))
+      (try (http/close! response) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))))
 
 ;; ─── Request + async send ─────────────────────────────────────────────────
 
@@ -432,7 +495,7 @@
   (loop [e e]
     (cond
       (nil? e) false
-      (contains? timeout-exception-classes (some-> (class e) .getSimpleName)) true
+      #?(:jank false :default (contains? timeout-exception-classes (some-> (class e) .getSimpleName))) true
       (str/includes? (str (ex-message e)) "timed out") true
       :else (recur (ex-cause e)))))
 
@@ -441,7 +504,7 @@
    have closed it)."
   [response]
   (when response
-    (try (http/close! response) (catch Exception _ nil))))
+    (try (http/close! response) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil))))
 
 (defn- abandon!
   "Mark an in-flight request abandoned and close its response if it arrived."
@@ -474,12 +537,13 @@
                                       "Mcp-Session-Id"))]
             (reset! (:session-id conn) session-id))
           (parse-http-response conn response id on-notification))))
-    (catch Exception e
-      (if (timeout-exception? e)
-        (transport/mcp-error
-         (str "MCP request timed out after " timeout-ms "ms: " method)
-         {:timeout-ms timeout-ms :method method})
-        e))))
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e
+      {::failure
+       (if (timeout-exception? e)
+         (transport/mcp-error
+          (str "MCP request timed out after " timeout-ms "ms: " method)
+          {:timeout-ms timeout-ms :method method})
+         e)})))
 
 (defn request!
   "POST a request and wait for its response (a background thread reads the
@@ -536,8 +600,8 @@
                                     {:timeout-ms timeout-ms :method method})))
 
       :else
-      (if (instance? Exception response)
-        (throw response)
+      (if (::failure response)
+        (throw (::failure response))
         (if (:error response)
           (throw (transport/mcp-error (str "MCP error " (:code (:error response)) ": "
                                            (:message (:error response)))
@@ -568,7 +632,7 @@
         ;; fire-and-forget: the body is never read — reap the transport
         ;; (curl: untrack pid + delete temp files) right away
         (http/close! response))
-      (catch Exception _ nil)))
+      (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
   nil)
 
 ;; ─── Subscriptions (2026-07-28) ──────────────────────────────────────────
@@ -582,9 +646,10 @@
    server-message dispatch, so a server->client request arriving on the
    subscription stream is answered like one on a request body."
   [conn listen-atom body]
-  (with-open [rdr (io/reader body)]
+  (read-lines body
+   (fn [next-line]
     (loop [event-name nil buf ""]
-      (let [line (.readLine rdr)]
+      (let [line (next-line)]
         (cond
           (nil? line) nil
           :else
@@ -596,12 +661,12 @@
                 data (recur event-name (sse/append-data buf data))
                 (and (str/blank? line) (seq buf))
                 (let [parsed (try (json/parse-string buf true)
-                                  (catch Exception _ nil))]
+                                  (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil))]
                   (when (and (map? parsed)
                              (transport/route-listen-frame! listen-atom parsed))
                     (transport/dispatch-server-message! conn parsed nil send-async!))
                   (recur nil ""))
-                :else (recur event-name buf)))))))))
+                :else (recur event-name buf))))))))))
 
 (defn listen!
   "Open CONN's 2026-07-28 subscription: one POST whose SSE response body
@@ -646,7 +711,7 @@
             reader (atom nil)
             stop! (fn []
                     (reset! stopped true)
-                    (when-let [t @reader] (.interrupt t))
+                    #?(:jank nil :default (when-let [t @reader] (.interrupt t)))
                     (http/close! response)
                     (deliver ended :stopped))]
         ;; the subscription state is installed before the reader starts, so
@@ -660,7 +725,7 @@
                          (try
                            (read-listen-stream! conn listen-atom (:body response))
                            (deliver ended (if @stopped :stopped :ended))
-                           (catch Exception e
+                           (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e
                              (deliver ended (if @stopped :stopped {:error e})))
                            (finally
                              (http/close! response)
@@ -695,7 +760,7 @@
                           :as :string
                           :throw? false
                           :timeout 10000})
-           (catch Exception _ nil))
+           (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil))
          (reset! (:session-id conn) nil)))
       true)
     false))
@@ -729,13 +794,16 @@
   [get-url data]
   (let [data (str/trim (or data ""))]
     (if (str/starts-with? data "{")
-      (let [parsed (try (json/parse-string data true) (catch Exception _ nil))]
+      (let [parsed (try (json/parse-string data true) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil))]
         (if (and (map? parsed) (string? (:uri parsed)))
           (:uri parsed)
           get-url))
       (if (str/starts-with? data "/")
-        (let [uri (java.net.URI. get-url)]
-          (str (.getScheme uri) "://" (.getAuthority uri) data))
+        #?(:jank (if-let [[_ origin] (re-find #"^([A-Za-z][A-Za-z0-9+.-]*://[^/?#]*)" get-url)]
+                   (str origin data)
+                   get-url)
+           :default (let [uri (java.net.URI. get-url)]
+                      (str (.getScheme uri) "://" (.getAuthority uri) data)))
         get-url))))
 
 (defn- drain-sse-stream
@@ -744,9 +812,10 @@
    channel; ::eof + close on EOF."
   [body ch endpoint-atom get-url endpoint-ready]
   (try
-    (with-open [rdr (io/reader body)]
+    (read-lines body
+     (fn [next-line]
       (loop [event-name nil buf ""]
-        (let [line (.readLine rdr)]
+        (let [line (next-line)]
           (cond
             (nil? line) nil
             :else
@@ -762,14 +831,14 @@
                     (try
                       (let [parsed (json/parse-string buf true)]
                         (when (map? parsed)
-                          (async/put! ch parsed)))
-                      (catch Exception _ nil)))
+                          (channel-put! ch parsed)))
+                      (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
                   (recur nil ""))
-                :else (recur event-name buf)))))))
-    (catch Exception _ nil)
+                :else (recur event-name buf))))))))
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)
     (finally
-      (async/put! ch transport/eof-marker)
-      (async/close! ch))))
+      (channel-put! ch transport/eof-marker)
+      (channel-close! ch))))
 
 (defn open-stream!
   "(Re)open the SSE GET stream; resets the response channel and stores the
@@ -794,8 +863,8 @@
     ;; gone with the old channel; a mid-stream transport failure there is
     ;; stale noise, not the reconnect's problem
     (when-let [prev @(:response conn)]
-      (try (http/close! prev) (catch Exception _ nil)))
-    (let [ch (async/chan 128)
+      (try (http/close! prev) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
+    (let [ch (make-channel)
           ready (promise)]
       ;; every (re)open gets its own endpoint-ready signal, so a request
       ;; waits for this stream's `endpoint` event rather than a stale one
@@ -824,7 +893,7 @@
    :on-401 (:on-401 opts)
    :on-notification (:on-notification opts)
    :reconnect-fn (:reconnect-fn opts)
-   :req-lock (Object.)})
+   :req-lock #?(:jank (atom nil) :default (Object.))})
 
 ;; ─── Messaging ────────────────────────────────────────────────────────────
 
@@ -847,7 +916,7 @@
   (or @(:endpoint-atom conn)
       (do
         (when-let [ready (some-> (:endpoint-ready conn) deref)]
-          (deref ready endpoint-wait-ms nil))
+          (concurrent/deref-signal ready nil endpoint-wait-ms))
         (or @(:endpoint-atom conn)
             (throw (transport/mcp-error "MCP connect failed: no SSE endpoint received"
                                         {:transport :sse}))))))
@@ -913,7 +982,7 @@
   (reset! (:closed conn) true)
   (reset! (:stream-open conn) false)
   (when-let [r @(:response conn)]
-    (try (http/close! r) (catch Exception _ nil)))
+    (try (http/close! r) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
   nil)
 
 (defn alive-sse?

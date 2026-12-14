@@ -22,7 +22,7 @@ kill-on-close of a child that ignores SIGTERM.
 
 core.async is used in exactly two places, both in the **legacy HTTP+SSE
 binding**: the `alts!!` wait loop in `transport.cljc` (`wait-for-response`)
-and the `chan`/`put!`/`close!` reader in `transport/http.clj`. The stdio
+and the `chan`/`put!`/`close!` reader in `transport/http.cljc`. The stdio
 and streamable-HTTP transports never touch a channel.
 
 A channel adapter (a `chan`/`alts!!` shim over `kmet.host.concurrent`) was
@@ -34,8 +34,9 @@ shared contract test on both hosts) is that primitive, and
 `wait-for-response` now takes its slices through `take-slice`: `alts!!`
 over a channel on the JVM, `take-timeout!` over a queue on jank. The loop
 itself is shared and tested natively (`test/native_stdio.jank`). Only the
-reader that fills the queue (`drain-sse-stream` in `transport/http.clj`)
-still uses core.async. No general core.async emulation is warranted.
+reader that fills the queue (`drain-sse-stream` in `transport/http.cljc`)
+chooses its channel by host: core.async on the JVM, a `concurrent/queue` on
+jank (kmetia-59b). No general core.async emulation is warranted.
 
 ## Changes needed in the JVM code (done)
 
@@ -43,21 +44,21 @@ still uses core.async. No general core.async emulation is warranted.
   behind `#?(:default ...)` and `wait-for-response` slices through `take-slice`.
 - `(catch Exception ...)` → `(catch #?(:jank :default :default Exception) ...)`
   (and `cpp/jank.runtime.object_ref` where `ex-data` is read).
-- `(Object.)` req-lock → `(atom nil)` on jank (the lock is only taken by
-  `client.clj`, which is not ported).
+- `(Object.)` req-lock → `(atom nil)` on jank (`client.cljc` takes it with
+  `with-req-lock`).
 - `try/catch/finally` in `listen!` and `request!` became compute-then-clean-up
   (jank cannot combine `finally` with a catch). The catch is `Throwable` on
   the JVM so the cleanup guarantee a `finally` gave is preserved.
 
 ## Gaps
 
-| Area | Blocker | Size |
-|---|---|---|
-| `client.clj` (845 lines) | `locking` on `:req-lock` (jank has no `locking`; use the FIFO promise chain from `jsonrpc.jank`), `Thread/sleep`, requires `transport/http` (and through it `auth`) | medium: split the HTTP requires behind `#?(:jank ...)` first |
-| `transport/http.clj` (922) | `io/reader` + `.readLine` over response bodies (use `net.sse/stream-loop`, which already takes native chunk sources), `java.util.Base64` (no native codec yet, ~20 lines of C++), `java.net.URI.` for the SSE endpoint URL, `locking` | medium |
-| legacy SSE binding | the reader in `drain-sse-stream` (`async/chan`, `put!`, `close!`) must feed a `concurrent/queue` instead | small once `http.clj` is ported |
-| `auth.clj` (1334) | JWT/OAuth live in `net` (`jwt.clj`, `oauth.clj`, not ported), MessageDigest/SecureRandom/Base64, local callback server | large; not needed for stdio servers |
-| `listen!` against single-threaded servers | none — but a server that cannot answer while a subscription is open stalls other requests (true on the JVM too) | n/a |
+| Area | Status |
+|---|---|
+| `client.cljc`, `transport/http.cljc` | **Ported** (kmetia-59b). Shared `.cljc`; host seams are reader conditionals. The request lock is the FIFO promise chain (`with-req-lock`: an atom holding the tail promise on jank, `locking` on the JVM), `Thread/sleep` is `concurrent/sleep!`, Base64 is `kmet.host.base64`, the SSE endpoint origin is a regex instead of `java.net.URI`, response bodies are read with a native line reader over `net.http/read-chunk!`, and the legacy SSE reader hands messages over a `concurrent/queue` instead of a core.async channel (the JVM keeps core.async). Tested against a loopback server (`test/fixtures/mcp_http_server.py`, `test/native_http.jank`). |
+| `auth.clj` (1334) | Not ported. JWT/OAuth live in `net` (`jwt.clj`, `oauth.clj`), plus MessageDigest/SecureRandom, and a local callback server. HTTP servers that need OAuth are out of reach natively; a static `:auth-headers` fn works. |
+| HTTP timeouts | `timeout-exception?` classifies JVM exception classes by name; natively the net layer fails with its own `ex-info`, so a transport timeout shows as the raw error. The request deadline itself (`await-result`) is unchanged. |
+| `listen!` stop | The JVM interrupts the reader thread; natively `stop!` closes the response, which makes the next `read-chunk!` end the stream (`http/close!` signals the reader, which polls). |
+| `listen!` against single-threaded servers | A server that cannot answer while a subscription is open stalls other requests (true on the JVM too). |
 
 Other behavior differences of the native `jsonrpc` (see its ns docstring):
 messages are byte strings, `connect-io` replaces `connect-streams`, the

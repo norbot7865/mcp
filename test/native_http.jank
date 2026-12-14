@@ -1,0 +1,192 @@
+(require '[clojure.string :as str]
+         '[clojure.test :as test :refer [deftest is testing]]
+         '[kmet.host.concurrent :as concurrent]
+         '[kmet.host.process :as process]
+         '[kmet.mcp.client :as client]
+         '[kmet.mcp.transport :as transport]
+         '[kmet.mcp.transport.http :as http]
+         '[kmet.net.http :as net-http]
+         '[kmet.net.json :as json])
+
+(defn with-server [f]
+  (let [p (process/start ["python3" "test/fixtures/mcp_http_server.py"] {:in :pipe :err :inherit})]
+    (try
+      (let [port (some-> (process/read-chunk! p :out) str/trim parse-long)]
+        (assert (pos? port))
+        (f (str "http://127.0.0.1:" port)))
+      (finally
+        (process/destroy-tree! p)
+        (process/close-streams! p)))))
+
+(defn thrown-data [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e [(ex-message e) (ex-data e)])))
+
+(defn state [base]
+  (json/parse-string (:body (net-http/get (str base "/state") {:proxy :none :timeout 5000})) true))
+
+(defn wait-until [pred]
+  (loop [n 0]
+    (cond (pred) true
+          (> n 300) false
+          :else (do (concurrent/sleep! 10) (recur (inc n))))))
+
+;; ─── pure helpers ────────────────────────────────────────────────────────
+
+(deftest header-encoding-uses-the-native-base64-codec
+  (is (= "plain" (http/encode-header-value "plain")))
+  (is (= "=?base64?aMOpbGxv?=" (http/encode-header-value "héllo")))
+  (is (= "=?base64?IHNwYWNl?=" (http/encode-header-value " space")))
+  (is (= "=?base64?PT9iYXNlNjQ/eD89?=" (http/encode-header-value "=?base64?x?=")))
+  (is (= {"Mcp-Param-Region" "us-west"}
+         (http/x-mcp-param-headers
+          {:type "object" :properties {:region {:type "string" :x-mcp-header "Region"}}}
+          {:region "us-west"}))))
+
+(deftest uri-templates-escape-natively
+  (is (= "x/a%20b%3F%23%25" (client/expand-uri-template "x/{v}" {:v "a b?#%"})))
+  (is (= "file:///a/b" (client/expand-uri-template "file:///{path}" {"path" "a/b"})))
+  (is (= "x/{y}/b" (client/expand-uri-template "x/{y}/{z}" {:z "b"}))))
+
+;; ─── streamable-HTTP against a loopback server ───────────────────────────
+
+(deftest streamable-http-round-trip
+  (with-server
+    (fn [base]
+      (let [conn (http/connect! (str base "/mcp") {})]
+        (try
+          (testing "initialize captures the session and later POSTs send it"
+            (is (= "fixture" (get-in (http/request! conn "initialize" {} 5000 nil {}) [:serverInfo :name])))
+            (is (= "session-1" @(:session-id conn)))
+            (http/send-async! conn {:jsonrpc "2.0" :method "notifications/initialized"})
+            (is (= {:tools [{:name "echo" :inputSchema {:type "object"}}]}
+                   (http/request! conn "tools/list" {} 5000 nil {})))
+            (is (= "session-1" (get-in (state base) [:last_headers :mcp-session-id])))
+            (is (= "application/json" (get-in (state base) [:last_headers :content-type]))))
+          (testing "a text/event-stream response: progress is dispatched, stale ids dropped"
+            (let [progress (atom [])
+                  result (http/request! conn "tools/call" {:name "stream"} 5000
+                                        #(swap! progress conj (get-in % [:params :progress])) {})]
+              (is (= "streamed" (get-in result [:content 0 :text])))
+              (is (= [1] @progress))))
+          (testing "a JSON-RPC error becomes an :mcp-error"
+            (let [[message data] (thrown-data #(http/request! conn "tools/call" {:name "fail"} 5000 nil {}))]
+              (is (= "MCP error -32000: tool failed" message))
+              (is (= :mcp-error (:type data)))
+              (is (= -32000 (:code data)))))
+          (testing "a fired cancel signal stops the wait and leaves the conn open"
+            (let [signal (atom false)
+                  waiter (future (thrown-data #(http/request! conn "tools/call" {:name "hang"} 20000 nil {:signal signal})))]
+              (concurrent/sleep! 300)
+              (reset! signal true)
+              (let [[message data] @waiter]
+                (is (true? (:cancelled data)) message))
+              (is (http/alive? conn))))
+          (testing "a request that outlives its timeout closes the conn"
+            (let [[message data] (thrown-data #(http/request! conn "tools/call" {:name "hang"} 300 nil {}))]
+              (is (= 300 (:timeout-ms data)) message)
+              (is (not (http/alive? conn)))))
+          (finally (http/close! conn {:terminate-http-session? false})))))))
+
+(deftest close-ends-the-session-with-a-delete
+  (with-server
+    (fn [base]
+      (let [conn (http/connect! (str base "/mcp") {})]
+        (http/request! conn "initialize" {} 5000 nil {})
+        (is (true? (http/terminate-http-session! conn)))
+        (is (wait-until #(= 1 (:deletes (state base)))) "the DELETE reached the server")
+        (is (nil? @(:session-id conn)))
+        (http/close! conn {:terminate-http-session? false})
+        (is (false? (http/terminate-http-session! conn)) "no session, no DELETE")))))
+
+(deftest a-401-retries-once-with-fresh-headers
+  (with-server
+    (fn [base]
+      (let [challenged (atom 0)
+            conn (http/connect! (str base "/secure")
+                                {:on-401 (fn [response]
+                                           (swap! challenged inc)
+                                           {"Authorization" "Bearer t"})})]
+        (try
+          (is (= "fixture" (get-in (http/request! conn "initialize" {} 5000 nil {}) [:serverInfo :name])))
+          (is (= 1 @challenged))
+          (is (= "Bearer t" (get-in (state base) [:last_headers :authorization])))
+          (finally (http/close! conn {:terminate-http-session? false})))))))
+
+(deftest the-subscription-delivers-frames-and-stops
+  (with-server
+    (fn [base]
+      (let [conn (http/connect! (str base "/listen") {})
+            frames (concurrent/queue)
+            listener (http/listen! conn {:toolsListChanged true} #(concurrent/put! frames %))
+            first-frame (concurrent/take-timeout! frames 5000 nil)
+            second-frame (concurrent/take-timeout! frames 5000 nil)]
+        (is (= :done (:status first-frame)))
+        (is (= transport/ack-method (get-in first-frame [:value :method])))
+        (is (= "notifications/tools/list_changed" (get-in second-frame [:value :method])))
+        ((:stop! listener))
+        (let [{:keys [status value]} (concurrent/deref-signal (:ended listener) nil 5000)]
+          (is (= :done status))
+          (is (= :stopped value)))
+        (is (nil? @(:listen conn)) "the subscription slot clears when the reader ends")
+        (http/close! conn {:terminate-http-session? false})))))
+
+;; ─── legacy HTTP+SSE ─────────────────────────────────────────────────────
+
+(deftest the-legacy-sse-binding-round-trips
+  (with-server
+    (fn [base]
+      (let [conn (http/connect-sse! (str base "/sse") {})]
+        (try
+          (http/open-stream! conn)
+          (is (http/alive-sse? conn))
+          (is (= (str base "/messages") @(:endpoint-atom (do (deref (deref (:endpoint-ready conn))) conn)))
+              "the endpoint event resolves against the GET url's origin")
+          (is (= {:tools [{:name "echo" :inputSchema {:type "object"}}]}
+                 (http/request-sse! conn "tools/list" {} 5000 nil {})))
+          (is (= "ok x" (get-in (http/request-sse! conn "tools/call" {:name "x"} 5000 nil {}) [:content 0 :text])))
+          (let [[message data] (thrown-data #(http/request-sse! conn "tools/call" {:name "fail"} 5000 nil {}))]
+            (is (= -32000 (:code data)) message))
+          (finally (http/close-sse! conn)))
+        (is (not (http/alive-sse? conn)))))))
+
+(deftest endpoint-urls-resolve-without-java-uri
+  (let [resolve @#'http/sse-endpoint-url]
+    (is (= "http://h:1/msg" (resolve "http://h:1/base" "/msg")))
+    (is (= "https://u@h.example:8080/msg?s=1" (resolve "https://u@h.example:8080/sse?x=1" "/msg?s=1")))
+    (is (= "http://other/x" (resolve "http://h:1/base" "{\"uri\":\"http://other/x\"}")))
+    (is (= "http://h:1/base" (resolve "http://h:1/base" "relative")))))
+
+(deftest native-bodies-split-lines-like-a-buffered-reader
+  (let [chunks (atom ["data: a\r" "\ndata: b\n\n" "data: c" "\r\n\r\n" "tail"])
+        body {:read-chunk! (fn [] (let [c (first @chunks)] (swap! chunks rest) c))
+              :close! (fn [])}
+        lines (atom [])]
+    (#'http/read-lines body (fn [next-line]
+                              (loop [] (when-let [l (next-line)] (swap! lines conj l) (recur)))))
+    (is (= ["data: a" "data: b" "" "data: c" "" "tail"] @lines))))
+
+(deftest the-sse-reader-hands-messages-over-a-queue-and-ends-it
+  (let [chunks (atom ["event: endpoint\ndata: /messages\n\n"
+                      "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"
+                      "event: message\ndata: not json\n\n"])
+        body {:read-chunk! (fn [] (let [c (first @chunks)] (swap! chunks rest) c))
+              :close! (fn [])}
+        ch (concurrent/queue)
+        endpoint (atom nil)
+        ready (promise)]
+    (#'http/drain-sse-stream body ch endpoint "http://h:1/sse" ready)
+    (is (= "http://h:1/messages" @endpoint))
+    (is (true? @ready))
+    (is (= {:status :done :value {:jsonrpc "2.0" :id 1 :result {}}} (concurrent/take-timeout! ch 100 nil)))
+    (is (= {:status :done :value transport/eof-marker} (concurrent/take-timeout! ch 100 nil))
+        "unparseable events are dropped; the stream end is marked")
+    (is (= {:status :done :value concurrent/closed} (concurrent/take-timeout! ch 100 nil))
+        "and the queue is closed after the marker")))
+
+(let [result (test/run-tests)]
+  (when-not (and (pos? (:test result)) (test/successful? result))
+    (throw (ex-info "native MCP HTTP suite failed" result)))
+  (when-not (zero? (concurrent/live-workers))
+    (concurrent/await-all [(promise)] 500))
+  (concurrent/exit! 0))

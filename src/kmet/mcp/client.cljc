@@ -80,6 +80,17 @@
   (when (and signal @signal)
     (throw (transport/cancelled-error method))))
 
+(defn- with-req-lock
+  "Run F while holding LOCK, the conn's per-conn request lock. A JVM monitor
+   there; natively an atom holding the FIFO tail promise (jank has no
+   `locking`), so callers run one at a time in arrival order."
+  [lock f]
+  #?(:jank (let [mine (promise)
+                 prev (first (swap-vals! lock (fn [_] mine)))]
+             (when prev (deref prev))
+             (try (f) (finally (deliver mine true))))
+     :default (locking lock (f))))
+
 (defn request!
   "Send a JSON-RPC request and return its :result. OPTS:
    {:timeout-ms n (default 120000) :on-notification (fn [notification])
@@ -122,10 +133,10 @@
                      ;; the lock object is created once per conn
                      ;; (stdio/http/sse) and shared by every caller of that
                      ;; conn
-                     #_{:clj-kondo/ignore [:locking-suspicious-lock]}
-                     (locking (:req-lock conn)
-                       (check-signal! signal method)
-                       (dispatch params)))]
+                     (with-req-lock (:req-lock conn)
+                       (fn []
+                         (check-signal! signal method)
+                         (dispatch params))))]
         (if (and modern? (= "input_required" (transport/result-type result)))
           (cond
             (seq (:inputRequests result)) (throw (input-required-error result))
@@ -166,7 +177,7 @@
   (when-let [state (listener-state conn)]
     (let [l @state]
       (when-let [stop-flag (:stop-flag l)] (reset! stop-flag true))
-      (when-let [stop! (:stop! l)] (try (stop!) (catch Exception _ nil)))
+      (when-let [stop! (:stop! l)] (try (stop!) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
       (swap! state assoc :stopped? true :stop! nil))))
 
 (defn close!
@@ -297,7 +308,7 @@
         (if-let [next-cursor (:nextCursor result)]
           (recur next-cursor templates)
           templates)))
-    (catch Exception e
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e
       (when-not (= -32601 (:code (ex-data e))) (throw e))
       [])))
 
@@ -308,6 +319,13 @@
   (request! conn "resources/read" {:uri uri}
             {:timeout-ms (or timeout-ms transport/default-request-timeout-ms)
              :signal signal}))
+
+(defn- hex-digit [n] (nth "0123456789ABCDEF" n))
+
+(defn- percent-byte
+  "%XX for a char code below 256 (jank's format has no %X)."
+  [n]
+  (str "%" (hex-digit (quot n 16)) (hex-digit (mod n 16))))
 
 (defn- uri-escape
   "Percent-escape a template variable's value: everything outside the
@@ -322,7 +340,7 @@
                 (if (or (> (int c) 126)
                         (re-matches #"[A-Za-z0-9\-._~!$&'()*+,;=:@/]" (str c)))
                   (str c)
-                  (format "%%%02X" (int c))))
+                  (percent-byte (int c))))
               (str s))))
 
 (defn expand-uri-template
@@ -332,15 +350,21 @@
    variable with no matching argument is left in place, so the server
    answers with its own error instead of us guessing a value."
   [uri-template args]
-  (let [args (or args {})]
-    (str/replace (str uri-template)
-                 #"\{([^{}]+)\}"
-                 (fn [match]
-                   (let [var-name (second match)
-                         value (get args var-name (get args (keyword var-name)))]
-                     (if (some? value)
-                       (uri-escape (str value))
-                       (first match)))))))
+  (let [args (or args {})
+        template (str uri-template)]
+    ;; Not str/replace with a fn: jank hands that fn the matched string, the
+    ;; JVM a [match group...] vector. re-seq returns the vector on both.
+    (loop [[[match var-name] & more] (seq (re-seq #"\{([^{}]+)\}" template))
+           from 0
+           out []]
+      (if-not match
+        (apply str (conj out (subs template from)))
+        (let [at (str/index-of template match from)
+              value (get args var-name (get args (keyword var-name)))]
+          (recur more
+                 (+ at (count match))
+                 (conj out (subs template from at)
+                       (if (some? value) (uri-escape (str value)) match))))))))
 
 ;; ─── Connect ──────────────────────────────────────────────────────────────
 
@@ -421,7 +445,7 @@
   (loop [version transport/modern-protocol-version]
     (let [outcome (try {:result (discover-request! conn version
                                                    transport/probe-timeout-ms)}
-                       (catch Exception e {:error e}))]
+                       (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e {:error e}))]
       (if-let [result (:result outcome)]
         (if-let [negotiated (transport/negotiate-version (:supportedVersions result))]
           (case (:era negotiated)
@@ -464,7 +488,7 @@
   (loop [version transport/modern-protocol-version]
     (let [outcome (try {:result (discover-request! conn version
                                                    transport/probe-timeout-ms)}
-                       (catch Exception e {:error e}))]
+                       (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e {:error e}))]
       (if-let [result (:result outcome)]
         (if-let [negotiated (transport/negotiate-version (:supportedVersions result))]
           (case (:era negotiated)
@@ -521,7 +545,7 @@
       (when-let [negotiated (transport/negotiate-version (:supportedVersions result))]
         (when (= :modern (:era negotiated))
           (establish-modern! conn (:version negotiated) result))))
-    (catch Exception _ nil)))
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
 
 (defn- establish-legacy!
   "Run the handshake — the era fallback whenever the probe established no
@@ -540,7 +564,7 @@
       {:era :legacy
        :version (:protocol-version initialized)
        :handshake initialized})
-    (catch Exception e
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e
       (if (and (probe-timed-out? probe-error) (:code (ex-data e)))
         (or (recover-modern! conn)
             (throw e))
@@ -609,7 +633,7 @@
                                   transport/modern-protocol-version)
                          nil)
       (establish-legacy! conn nil))
-    (catch Exception e
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e
       (if (hint-contradicted? era e)
         (detect-and-establish! conn)
         (throw e)))))
@@ -700,7 +724,7 @@
         ;; repoint them at the conn the caller will store
         (when-let [r (:conn-ref conn)] (reset! r conn))
         (assoc established :conn conn))
-      (catch Exception e
+      (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e
         (close! conn)
         (throw e)))))
 
@@ -749,7 +773,7 @@
     (swap! state assoc :stop! stop!)
     ;; close! may have set the stop flag before this attempt installed its
     ;; stop fn — then nobody else can end it, so end it here
-    (when @(:stop-flag @state) (try (stop!) (catch Exception _ nil)))
+    (when @(:stop-flag @state) (try (stop!) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
     (let [outcome (deref ended)]
       (swap! state assoc :stop! nil)
       (cond
@@ -765,7 +789,7 @@
   (let [end (+ (concurrent/monotonic-ms) ms)]
     (loop []
       (when (and (not @stop-flag) (< (concurrent/monotonic-ms) end))
-        (Thread/sleep (min 100 (- end (concurrent/monotonic-ms))))
+        (concurrent/sleep! (min 100 (- end (concurrent/monotonic-ms))))
         (recur)))))
 
 (defn- listen-loop!
@@ -783,9 +807,9 @@
       (when-not @stop-flag
         (when restore?
           (swap! state assoc :restored? true)
-          (try (on-restored) (catch Exception _ nil)))
+          (try (on-restored) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))
         (let [outcome (try (listen-attempt! conn state)
-                           (catch Exception e {:error e}))]
+                           (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) e {:error e}))]
           (when-not (or @stop-flag (= :stopped outcome))
             (if (< attempt (count listen-backoff-ms))
               (do (sleep-listen! (nth listen-backoff-ms attempt) stop-flag)
@@ -793,7 +817,7 @@
               ;; the subscription cannot be kept alive any more: close the
               ;; conn so the next use reconnects from scratch
               (do (swap! state assoc :failed? true)
-                  (try (close! conn) (catch Exception _ nil))))))))))
+                  (try (close! conn) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil))))))))))
 
 (defn listen!
   "Open CONN's 2026-07-28 subscription (one per conn — a live listener is
@@ -839,7 +863,7 @@
            (fn [msg]
              (observe-listen-frame! state msg)
              (when on-frame
-               (try (on-frame msg) (catch Exception _ nil)))))
+               (try (on-frame msg) (catch #?(:jank cpp/jank.runtime.object_ref :default Exception) _ nil)))))
     (reset! (:listener conn) state)
     (concurrent/spawn (fn [] (listen-loop! conn state)))
     state))
