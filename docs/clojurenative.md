@@ -28,17 +28,19 @@ and streamable-HTTP transports never touch a channel.
 A channel adapter (a `chan`/`alts!!` shim over `kmet.host.concurrent`) was
 not needed: `kmet.net.jsonrpc` (native port) already routes responses
 through per-request promises and `concurrent/deref-signal` supplies the
-timeout and cancel wait. The SSE binding needs one new host primitive: its reader `put!`s into a
-`concurrent/queue`, and `wait-for-response` must replace `alts!!` with a
-*timed, signal-aware take*. `kmet.host.concurrent` has only a blocking
-`take!` today (no timed take), so that is a small addition to `host`
-(poll the queue's state with `deref-signal`'s slice loop). No general
-core.async emulation is warranted.
+timeout and cancel wait. The SSE binding's wait loop needed one host primitive: a *timed,
+signal-aware take*. `kmet.host.concurrent/take-timeout!` (host `f8056b1`,
+shared contract test on both hosts) is that primitive, and
+`wait-for-response` now takes its slices through `take-slice`: `alts!!`
+over a channel on the JVM, `take-timeout!` over a queue on jank. The loop
+itself is shared and tested natively (`test/native_stdio.jank`). Only the
+reader that fills the queue (`drain-sse-stream` in `transport/http.clj`)
+still uses core.async. No general core.async emulation is warranted.
 
 ## Changes needed in the JVM code (done)
 
-- `transport.clj`/`stdio.clj` renamed to `.cljc`; the core.async require and
-  `wait-for-response` sit behind `#?(:default ...)`.
+- `transport.clj`/`stdio.clj` renamed to `.cljc`; the core.async require sits
+  behind `#?(:default ...)` and `wait-for-response` slices through `take-slice`.
 - `(catch Exception ...)` → `(catch #?(:jank :default :default Exception) ...)`
   (and `cpp/jank.runtime.object_ref` where `ex-data` is read).
 - `(Object.)` req-lock → `(atom nil)` on jank (the lock is only taken by
@@ -53,7 +55,7 @@ core.async emulation is warranted.
 |---|---|---|
 | `client.clj` (845 lines) | `locking` on `:req-lock` (jank has no `locking`; use the FIFO promise chain from `jsonrpc.jank`), `Thread/sleep`, requires `transport/http` (and through it `auth`) | medium: split the HTTP requires behind `#?(:jank ...)` first |
 | `transport/http.clj` (922) | `io/reader` + `.readLine` over response bodies (use `net.sse/stream-loop`, which already takes native chunk sources), `java.util.Base64` (no native codec yet, ~20 lines of C++), `java.net.URI.` for the SSE endpoint URL, `locking` | medium |
-| legacy SSE binding | core.async reader and `alts!!` loop (see above) | small once `http.clj` is ported |
+| legacy SSE binding | the reader in `drain-sse-stream` (`async/chan`, `put!`, `close!`) must feed a `concurrent/queue` instead | small once `http.clj` is ported |
 | `auth.clj` (1334) | JWT/OAuth live in `net` (`jwt.clj`, `oauth.clj`, not ported), MessageDigest/SecureRandom/Base64, local callback server | large; not needed for stdio servers |
 | `listen!` against single-threaded servers | none — but a server that cannot answer while a subscription is open stalls other requests (true on the JVM too) | n/a |
 
