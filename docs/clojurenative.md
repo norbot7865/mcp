@@ -28,10 +28,12 @@ and streamable-HTTP transports never touch a channel.
 A channel adapter (a `chan`/`alts!!` shim over `kmet.host.concurrent`) was
 not needed: `kmet.net.jsonrpc` (native port) already routes responses
 through per-request promises and `concurrent/deref-signal` supplies the
-timeout and cancel wait. The SSE binding can use the same shape: its reader
-`put!`s into a `concurrent/queue`, and `wait-for-response` swaps `alts!!`
-for `take-with-timeout` over that queue. That is the whole rewrite; no
-general core.async emulation is warranted.
+timeout and cancel wait. The SSE binding needs one new host primitive: its reader `put!`s into a
+`concurrent/queue`, and `wait-for-response` must replace `alts!!` with a
+*timed, signal-aware take*. `kmet.host.concurrent` has only a blocking
+`take!` today (no timed take), so that is a small addition to `host`
+(poll the queue's state with `deref-signal`'s slice loop). No general
+core.async emulation is warranted.
 
 ## Changes needed in the JVM code (done)
 
